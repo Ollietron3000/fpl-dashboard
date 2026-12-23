@@ -1,0 +1,67 @@
+name: Build FPL dashboard
+
+# Manual trigger only: Actions tab -> "Build FPL dashboard" -> "Run workflow"
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Never run two deployments at once; let an in-progress one finish
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install requirements
+        run: pip install -r requirements.txt
+
+      - name: Fetch FPL data
+        run: python fetch_fpl.py
+
+      # Understat has been down since Dec 2026 and nothing downstream reads its
+      # output, so a failure here is reported but does not stop the pipeline.
+      - name: Fetch Understat data
+        run: python fetch_understat.py
+        continue-on-error: true
+
+      - name: Merge data
+        run: python merge.py
+
+      - name: Generate dashboard
+        run: python generate_dashboard.py
+
+      - name: Prepare Pages site
+        run: |
+          mkdir -p _site
+          cp fpl_dashboard.html _site/index.html
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
