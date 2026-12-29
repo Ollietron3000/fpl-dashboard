@@ -20,8 +20,13 @@ Understat was previously used for shot data, but was removed in December 2026 be
    - Calculates custom fixture difficulty ratings (see methodology below), xFPL and xCS
    - Outputs: `data/merged_players.json`, `data/merged_teams.json`
 
-3. `generate_dashboard.py`
-   - Reads `data/merged_players.json`
+3. `my_team.py`
+   - Judges your squad for the "My Team" tab (see "My Team tab" below)
+   - Reads `data/match_history.json` and `data/my_squad.json`, both saved by `fetch_fpl.py`
+   - Outputs: `data/my_team.json`. If it fails, the other tabs still build
+
+4. `generate_dashboard.py`
+   - Reads `data/merged_players.json` and `data/my_team.json`
    - Writes a self-contained `fpl_dashboard.html`
    - Opens the dashboard in the default browser automatically
    
@@ -59,7 +64,7 @@ Please note, 2 is the maximum number of points any player can accumulate for DEF
 ## Running the full process
 
 ```
-python fetch_fpl.py && python merge.py && python generate_dashboard.py
+python fetch_fpl.py && python merge.py && (python my_team.py || echo "My Team step failed") && python generate_dashboard.py
 ```
 
 Or just ask Claude Code: "run my FPL process"
@@ -221,6 +226,64 @@ On each of the tabs, I want the fields to be in defined sections of the table, t
 
 I would like all of these sections to be collapsible with a right-pointing arrow, so the user can clean out the visualisation to their desire.
 
+
+## My Team tab
+
+Flags squad players who are underperforming over several matches. All settings, including the
+FPL team ID and verdict thresholds, are in `config.py`. Don't change thresholds without asking.
+
+**Squad:** `/api/entry/{team_id}/event/{gw}/picks/` for the current gameweek. If the active chip is
+Free Hit, the previous gameweek's squad is used. Later transfers aren't included.
+
+**Window:** each club's last 6 completed *matches* (not gameweeks), taken from the player's FPL
+history. A missed match counts as 0 points, 0 xFPL and 0 minutes. Averages weight the latest match
+1.0 and each earlier one 0.9 times the next. Under 4 matches = "Not enough data".
+
+**Match-level xFPL** (backward-looking; separate from the forward `xfpl` used in other tabs):
+
+```
+appearance points (2 if 60+ mins, 1 if fewer, 0 if missed)
++ (xG × goal_pts + xA × 3) × attack multiplier
++ e^(-team xGC × defence multiplier) × cs_pts          [60+ minutes only]
+- expected goals-conceded deduction                    [GKP and DEF]
++ actual save points (saves ÷ 3, rounded down)         [GKP]
++ actual DEFCON points                                 [DEF 10+, MID and FWD 12+]
++ season average bonus per appearance                  [only if he played]
+```
+
+- Team xG = sum of its players' xG in that match. Team xGC = the highest xGC among its players
+  (someone on the pitch throughout). The club comes from the fixture, so transfers are handled.
+- Goals-conceded deduction = average of floor(goals ÷ 2) under a Poisson model, with xGC scaled by
+  minutes ÷ 90.
+- Attack multiplier = league average xGC ÷ opponent's xGC. Defence multiplier = league average xG ÷
+  opponent's xG. Both use FPL figures from up to 10 matches before that kick-off, and are capped at
+  0.7–1.4. If the opponent has under 3 earlier matches, no adjustment is made.
+- FPL does award DEFCON points to forwards (12+). Only this calculation includes them.
+
+**Peers:** up to 15 closest-priced players in the same position, within £1.5m, averaging 60+ minutes
+over the window. Ties go to whoever played more minutes. Peers are never chosen by recent points.
+With fewer than 8, a straight points-versus-price (and xFPL-versus-price) line through all other
+regulars in the position is used: its value replaces the median and the spread around it gives
+percentiles. This is labelled an estimate, or "low confidence" if his price is outside the range of
+the players on the line.
+
+**"Below peers" count:** matches where his xFPL was below the median of all peer match scores in the
+window (or below the trend line value).
+
+**Verdicts** (first match wins; counts are out of 6, scaled and rounded up for other totals):
+1. Availability: missed 2+ matches
+2. Running hot: xFPL in the bottom third of peers, points at or above the median
+3. Review: below peers in 5+ matches and average xFPL in the bottom third
+4. Watch: below peers in 4+ matches and average xFPL below the median
+5. Unlucky, hold: points in the bottom third, xFPL at or above the median
+6. Keep: everything else
+
+**Replacements** (Review and Availability only): same position, not owned, status available, averaging
+60+ minutes, within current price + bank, max 3 per club. Ranked by the existing forward `xfpl` ×
+number of fixtures in the next 5 gameweeks. This ignores fixture difficulty, except for goalkeeper saves.
+
+**Backtest:** `python backtest.py` (not part of the normal run) writes `backtest_results.md`.
+**Tests:** `python -m unittest discover tests` (all test data is invented and labelled).
 
 ## Requirements
 

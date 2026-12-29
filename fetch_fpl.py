@@ -7,6 +7,8 @@ Outputs:
   data/fpl_teams.json       - team id -> name/short_name mapping
   data/last5_gw_info.json   - last 5 completed GW numbers + earliest kickoff date (used by merge.py)
   data/fpl_team_form.json   - rolling 10-GW team xG / xGC per game (used by merge.py)
+  data/match_history.json   - every player's match-by-match record (used by my_team.py, backtest.py)
+  data/my_squad.json        - your FPL squad, or the reason it could not be loaded (used by my_team.py)
 """
 
 import json
@@ -19,6 +21,8 @@ import truststore
 # Use the Windows certificate store so HTTPS works behind antivirus TLS scanning (e.g. Avast)
 truststore.inject_into_ssl()
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from config import FPL_TEAM_ID
 
 FPL_BASE         = "https://fantasy.premierleague.com/api"
 BOOTSTRAP        = f"{FPL_BASE}/bootstrap-static/"
@@ -277,6 +281,131 @@ def compute_fpl_team_form(
     return result
 
 
+# ---------------------------------------------------------------------------
+# My Team tab inputs. Failures here must never stop the rest of the dashboard.
+# ---------------------------------------------------------------------------
+
+def _get_json(url: str) -> dict:
+    """Like fetch(), but raises on failure instead of ending the program."""
+    for attempt in range(3):
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=15)
+            r.raise_for_status()
+            return r.json()
+        except (requests.RequestException, ValueError):
+            if attempt == 2:
+                raise
+            time.sleep(2)
+
+
+def fetch_my_squad(bs: dict, team_id: int = FPL_TEAM_ID) -> dict:
+    """
+    Squad as of the latest gameweek deadline. Free Hit squads are temporary, so in
+    a Free Hit week this returns the squad from the gameweek before.
+    """
+    try:
+        gw = next((e["id"] for e in bs["events"] if e.get("is_current")), None)
+        if gw is None:
+            raise ValueError("no gameweek has started yet")
+        current_gw = gw
+        data = _get_json(f"{FPL_BASE}/entry/{team_id}/event/{gw}/picks/")
+        while data.get("active_chip") == "freehit" and gw > 1:
+            gw  -= 1
+            data = _get_json(f"{FPL_BASE}/entry/{team_id}/event/{gw}/picks/")
+        ids = [p["element"] for p in data["picks"]]
+        if not ids:
+            raise ValueError("FPL returned an empty squad")
+        return {
+            "ok":            True,
+            "gw":            gw,
+            "current_gw":    current_gw,
+            "free_hit_skipped": gw != current_gw,
+            "bank":          data["entry_history"]["bank"] / 10,
+            "player_ids":    ids,
+        }
+    except Exception as e:
+        print(f"  WARNING: could not load squad {team_id}: {e}", file=sys.stderr)
+        return {"ok": False, "error": f"FPL did not return your squad ({type(e).__name__})."}
+
+
+def build_match_history(bs: dict, all_fixtures: list, raw_summaries: dict) -> dict:
+    """Match-by-match record of every player, limited to completed matches."""
+    fixtures = {
+        f["id"]: {"gw": f["event"], "kickoff": f["kickoff_time"], "home": f["team_h"], "away": f["team_a"]}
+        for f in all_fixtures
+        if f.get("finished") and f.get("kickoff_time") and f.get("event") is not None
+    }
+    num = lambda h, key: float(h.get(key) or 0)
+    players = {}
+    for p in bs["elements"]:
+        summary = raw_summaries.get(p["id"])
+        if not summary:
+            continue
+        players[p["id"]] = {
+            "name":     p["web_name"],
+            "team":     p["team"],
+            "position": POS_MAP.get(p["element_type"], "?"),
+            "price":    p["now_cost"] / 10,
+            "status":   p["status"],
+            "news":     p.get("news") or "",
+            "matches": [
+                {
+                    "fixture": h["fixture"],
+                    "home":    bool(h["was_home"]),
+                    "price":   h["value"] / 10,
+                    "minutes": int(num(h, "minutes")),
+                    "points":  int(num(h, "total_points")),
+                    "xg":      num(h, "expected_goals"),
+                    "xa":      num(h, "expected_assists"),
+                    "xgc":     num(h, "expected_goals_conceded"),
+                    "goals":   int(num(h, "goals_scored")),
+                    "assists": int(num(h, "assists")),
+                    "cs":      int(num(h, "clean_sheets")),
+                    "gc":      int(num(h, "goals_conceded")),
+                    "saves":   int(num(h, "saves")),
+                    "bonus":   int(num(h, "bonus")),
+                    "dc":      int(num(h, "defensive_contribution")),
+                }
+                for h in summary.get("history", [])
+                if h["fixture"] in fixtures
+            ],
+        }
+    return {
+        "events":   [{"id": e["id"], "deadline": e["deadline_time"], "finished": bool(e.get("finished"))}
+                     for e in bs["events"]],
+        "teams":    {t["id"]: t["short_name"] for t in bs["teams"]},
+        "fixtures": fixtures,
+        "players":  players,
+    }
+
+
+def save_my_team_inputs(bs: dict, all_fixtures: list, raw_summaries: dict) -> None:
+    # Remove old copies first so a failure can never show an out-of-date squad
+    for path in ("data/my_squad.json", "data/match_history.json"):
+        if os.path.exists(path):
+            os.remove(path)
+    try:
+        squad = fetch_my_squad(bs)
+        with open("data/my_squad.json", "w") as f:
+            json.dump(squad, f, indent=2)
+
+        # Players who left the league are skipped by the main tabs, but their xG still
+        # belongs in their old club's totals, and one could still be in the squad.
+        squad_ids = set(squad.get("player_ids", []))
+        summaries = dict(raw_summaries)
+        leavers   = [p for p in bs["elements"]
+                     if p["id"] not in summaries and (p.get("minutes") or p["id"] in squad_ids)]
+        if leavers:
+            summaries.update(fetch_all_element_summaries(leavers))
+
+        history = build_match_history(bs, all_fixtures, summaries)
+        with open("data/match_history.json", "w") as f:
+            json.dump(history, f)
+        print(f"  Saved match history for {len(history['players'])} players -> data/match_history.json")
+    except Exception as e:
+        print(f"  WARNING: My Team data could not be saved: {e!r}", file=sys.stderr)
+
+
 def main():
     print("=== fetch_fpl.py ===")
 
@@ -429,6 +558,9 @@ def main():
     with open("data/fpl_team_form.json", "w") as f:
         json.dump(team_form, f, indent=2)
     print(f"  Saved form data for {len(team_form)} teams -> data/fpl_team_form.json")
+
+    # --- My Team tab (squad + match history) ---
+    save_my_team_inputs(bs, fx, raw_summaries)
 
     print("=== fetch_fpl.py complete ===\n")
 
