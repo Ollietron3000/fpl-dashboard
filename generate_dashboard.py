@@ -40,7 +40,17 @@ STATUS_COLOURS = {
 }
 
 
-def build_html(players: list, teams: list, generated_at: str) -> str:
+def load_my_team() -> dict:
+    """My Team results. If they are missing, the tab shows a message instead."""
+    try:
+        with open("data/my_team.json") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"ok": False, "message": "The My Team analysis did not run this time."}
+
+
+def build_html(players: list, teams: list, my_team: dict, generated_at: str) -> str:
+    my_team_json = json.dumps(my_team).replace("</", "<\\/")
     players_json = json.dumps(players)
     teams_json   = json.dumps(teams)
 
@@ -169,6 +179,46 @@ canvas#chart-canvas{{display:block;width:100%}}
 .chart-header{{display:flex;align-items:baseline;gap:12px;margin-bottom:4px}}
 .chart-title{{font-size:15px;font-weight:600;color:#fff}}
 .chart-subtitle{{font-size:12px;color:#7890a8}}
+/* My Team tab */
+@media (max-width:600px){{
+  .tab-bar{{padding:0 4px}}
+  .tab-btn{{flex:1 1 auto;padding:10px 4px;font-size:12px;white-space:nowrap}}
+}}
+.mt{{padding:14px;max-width:1180px;margin:0 auto}}
+.mt-summary{{font-size:15px;font-weight:600;color:#fff;line-height:1.4}}
+.mt-note{{font-size:12px;color:#9fb3c8;line-height:1.5;margin-top:4px}}
+.mt-msg{{background:#19253a;border:1px solid #2a3d56;border-radius:8px;padding:20px;line-height:1.5}}
+.mt-grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,340px),1fr));
+  gap:12px;margin-top:14px;align-items:start}}
+.mt-card{{background:#19253a;border:1px solid #2a3d56;border-radius:8px;padding:12px;min-width:0}}
+.mt-head{{display:flex;align-items:center;gap:8px;flex-wrap:wrap}}
+.mt-name{{font-size:15px;font-weight:600;color:#fff}}
+.mt-meta{{font-size:12px;color:#9fb3c8}}
+.mt-verdict{{margin-left:auto;padding:3px 9px;border-radius:6px;font-size:12px;font-weight:700}}
+.mt-v-bad{{background:#7f1d1d;color:#fca5a5}}
+.mt-v-warn{{background:#78350f;color:#fcd34d}}
+.mt-v-info{{background:#1e3a6e;color:#93c5fd}}
+.mt-v-good{{background:#065f46;color:#6ee7b7}}
+.mt-v-none{{background:#2a3d56;color:#dce6f0}}
+.mt-reason{{margin:8px 0;line-height:1.45}}
+.mt-est{{font-size:11px;color:#fcd34d;line-height:1.4;margin-bottom:6px}}
+.mt-card table{{background:none;border:none;font-size:12px}}
+.mt-card th,.mt-card tr:hover th{{background:none;position:static;cursor:default;padding:4px;font-size:10px;
+  color:#9fb3c8;text-align:right;text-transform:none;letter-spacing:0;white-space:normal;vertical-align:bottom}}
+.mt-card td,.mt-card tr:hover td{{background:none;padding:5px 4px;text-align:right;font-variant-numeric:tabular-nums}}
+.mt-card th:first-child,.mt-card td:first-child{{text-align:left;white-space:normal}}
+.mt-card td b{{color:#fff}}
+.mt-facts{{font-size:12px;color:#9fb3c8;margin:8px 0;line-height:1.5}}
+.mt-facts b{{color:#fff}}
+.mt-chart{{display:block;width:100%;height:auto}}
+.mt-legend{{display:flex;gap:12px;flex-wrap:wrap;font-size:11px;color:#9fb3c8;margin-top:8px}}
+.mt-legend span{{display:inline-flex;align-items:center;gap:4px}}
+.mt-sub{{font-size:11px;color:#9fb3c8;margin:10px 0 4px}}
+.mt-fix{{display:flex;flex-wrap:wrap;gap:3px}}
+.mt-fix .pill{{width:34px;height:24px}}
+.mt-card details{{border-top:1px solid #2a3d56;margin-top:10px}}
+.mt-card details + details{{margin-top:0}}
+.mt-card summary{{cursor:pointer;padding:11px 0;color:#00c9a7;font-size:12.5px;font-weight:600}}
 </style>
 </head>
 <body>
@@ -184,6 +234,7 @@ canvas#chart-canvas{{display:block;width:100%}}
   <button class="tab-btn" onclick="setMainTab('chart',this)">Player Chart</button>
   <button class="tab-btn" onclick="setMainTab('teams',this)">Teams</button>
   <button class="tab-btn" onclick="setMainTab('h2h',this)">Head-to-Head</button>
+  <button class="tab-btn" onclick="setMainTab('myteam',this)">My Team</button>
 </div>
 
 <div id="tab-players">
@@ -264,6 +315,10 @@ canvas#chart-canvas{{display:block;width:100%}}
     </table>
   </div>
 </div><!-- /tab-h2h -->
+
+<div id="tab-myteam" style="display:none">
+  <div class="mt" id="mt-body"></div>
+</div><!-- /tab-myteam -->
 
 <div class="footer">
   Data: FPL API (players, fixtures, per-GW xG/xA/xGC) ·
@@ -809,6 +864,108 @@ function renderH2H() {{
 }}
 
 // -----------------------------------------------------------------------
+// My Team tab (all numbers come ready-made from my_team.py)
+// -----------------------------------------------------------------------
+const MY_TEAM = {my_team_json};
+const MT_CLASS = {{
+  'Review':'mt-v-bad', 'Availability':'mt-v-bad', 'Watch':'mt-v-warn', 'Running hot':'mt-v-warn',
+  'Unlucky, hold':'mt-v-info', 'Keep':'mt-v-good', 'Not enough data':'mt-v-none',
+}};
+const mtEsc = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const mtNum = v => v == null ? '–' : v.toFixed(1);
+
+function mtFixtures(c) {{
+  const isDef = c.position === 'GKP' || c.position === 'DEF';
+  if (!c.fixtures.length) return '<span class="na">No fixtures available</span>';
+  return c.fixtures.slice(0, 5).map(slot => {{
+    if (slot.is_blank) return slotHtml(slot);
+    const pills = slot.fixtures.map(f => {{
+      const idx  = isDef ? f.def_difficulty_index : f.atk_difficulty_index;
+      const band = isDef ? f.def_difficulty_band  : f.atk_difficulty_band;
+      const name = f.home ? f.opponent_short.toUpperCase() : f.opponent_short.toLowerCase();
+      return `<span class="pill ${{BAND_CLASS[band] || 'pill-unknown'}}" title="GW${{slot.gw}}"><span>${{mtEsc(name)}}</span>
+        <span class="diff-label">${{idx == null ? '?' : Math.round(idx)}}</span></span>`;
+    }}).join('');
+    return slot.is_double
+      ? `<div class="gw-slot gw-double">${{pills}}<span class="dgw-badge">2×</span></div>`
+      : `<div class="gw-slot">${{pills}}</div>`;
+  }}).join('');
+}}
+
+function mtChart(c) {{
+  const W = 320, top = 12, base = 88, ms = c.matches, step = W / ms.length;
+  const vals = ms.flatMap(m => [m.xfpl, m.points]).concat(c.match_bar ?? 0);
+  const hi = Math.max(6, ...vals), lo = Math.min(0, ...vals);
+  const y = v => top + (hi - v) / (hi - lo) * (base - top);
+  const cols = ms.map((m, i) => {{
+    const x = step * (i + .5), a = y(Math.max(0, m.xfpl)), b = y(Math.min(0, m.xfpl));
+    const label = m.home ? m.opponent.toUpperCase() : m.opponent.toLowerCase();
+    return `<rect x="${{x - 10}}" y="${{a}}" width="20" height="${{Math.max(0, b - a)}}" rx="3" fill="#00a98d"/>
+      <circle cx="${{x}}" cy="${{y(m.points)}}" r="4.5" fill="#d98a06" stroke="#19253a" stroke-width="2"/>
+      <text x="${{x}}" y="103" text-anchor="middle" fill="#dce6f0" font-size="10">${{mtEsc(label)}}</text>
+      <text x="${{x}}" y="116" text-anchor="middle" fill="${{m.minutes ? '#9fb3c8' : '#fca5a5'}}" font-size="10">${{m.minutes ? m.minutes + "'" : 'missed'}}</text>`;
+  }}).join('');
+  const line = c.match_bar == null ? '' :
+    `<line x1="0" x2="${{W}}" y1="${{y(c.match_bar)}}" y2="${{y(c.match_bar)}}" stroke="#dce6f0" stroke-width="1.5" stroke-dasharray="4 3"/>`;
+  return `<div class="mt-legend">
+      <span><svg width="10" height="10"><rect width="10" height="10" rx="2" fill="#00a98d"/></svg>xFPL</span>
+      <span><svg width="10" height="10"><circle cx="5" cy="5" r="4" fill="#d98a06"/></svg>Points</span>
+      ${{line ? '<span><svg width="16" height="10"><line x2="16" y1="5" y2="5" stroke="#dce6f0" stroke-width="1.5" stroke-dasharray="4 3"/></svg>Peer xFPL ' + mtNum(c.match_bar) + '</span>' : ''}}
+    </div>
+    <svg class="mt-chart" viewBox="0 0 ${{W}} 120" role="img" aria-label="xFPL and points in each match, oldest first; figures are in the match table below">
+      <line x1="0" x2="${{W}}" y1="${{y(0)}}" y2="${{y(0)}}" stroke="#2a3d56"/>${{cols}}${{line}}</svg>`;
+}}
+
+function mtCard(c) {{
+  const head = `<div class="mt-head"><span class="pos-badge pos-${{c.position}}">${{c.position}}</span>
+    <span class="mt-name">${{mtEsc(c.name)}}</span>${{statusBadge(c)}}
+    <span class="mt-meta">${{mtEsc(c.team)}} · £${{c.price.toFixed(1)}}m</span>
+    <span class="mt-verdict ${{MT_CLASS[c.verdict]}}">${{c.verdict}}</span></div>
+    <div class="mt-reason">${{mtEsc(c.reason)}}${{c.news ? '<br><span class="mt-meta">' + mtEsc(c.news) + '</span>' : ''}}</div>`;
+  if (!c.matches) return `<div class="mt-card">${{head}}</div>`;
+
+  const row = (label, avg, d) => `<tr><td>${{label}}</td><td><b>${{mtNum(avg)}}</b></td><td>${{mtNum(d.median)}}</td><td>${{mtNum(d.p75)}}</td><td>${{Math.round(d.pct)}}</td></tr>`;
+  let compare = '';
+  if (c.points) {{
+    if (c.trend) compare += `<div class="mt-est">Estimate${{c.low_confidence ? ' (low confidence)' : ''}}: too few similarly priced regulars, so this uses the points-versus-price trend across ${{c.peer_total}} players. Percentiles are relative to price.${{c.low_confidence ? ' This price is outside the range of those players.' : ''}}</div>`;
+    compare += `<table><thead><tr><th>Per match</th><th>Player</th><th>${{c.trend ? 'Trend' : 'Peer median'}}</th><th>Peer top 25%</th><th>Percentile</th></tr></thead>
+      <tbody>${{row('Points', c.avg_points, c.points)}}${{row('xFPL', c.avg_xfpl, c.xfpl)}}</tbody></table>`;
+  }}
+  const facts = `<div class="mt-facts">${{c.below != null ? `xFPL below peers in <b>${{c.below}} of ${{c.n}}</b> · ` : ''}}Minutes <b>${{c.minutes_trend}}</b>, average ${{c.avg_mins}}</div>`;
+
+  let swaps = '';
+  if (c.replacements) {{
+    swaps = `<div class="mt-sub">Possible replacements: xFPL over the next 5 gameweeks${{c.next5 != null ? ` (${{mtEsc(c.name)}}: ${{c.next5.toFixed(1)}})` : ''}}</div>` +
+      (c.replacements.length ? `<table><thead><tr><th>Player</th><th>Price</th><th>xFPL</th><th>Gain</th></tr></thead><tbody>${{c.replacements.map(r =>
+        `<tr><td><b>${{mtEsc(r.name)}}</b> ${{mtEsc(r.team)}}</td><td>£${{r.price.toFixed(1)}}m</td><td>${{r.next5.toFixed(1)}}</td><td>${{r.gain == null ? 'n/a' : '+' + r.gain.toFixed(1)}}</td></tr>`).join('')}}</tbody></table>
+        <div class="mt-meta" style="margin-top:4px;line-height:1.4">Uses today's price plus £${{MY_TEAM.bank.toFixed(1)}}m bank. Your real selling price may be lower.</div>`
+      : '<div class="mt-meta">No affordable player has a higher xFPL.</div>');
+  }}
+  const matches = c.n ? `<details><summary>Match by match</summary><table><thead><tr><th>Match</th><th>Mins</th><th>Points</th><th>xFPL</th></tr></thead><tbody>${{c.matches.map(m =>
+      `<tr><td>GW${{m.gw}} ${{mtEsc(m.opponent)}} (${{m.home ? 'H' : 'A'}})</td><td>${{m.minutes}}</td><td>${{m.points}}</td><td>${{m.xfpl.toFixed(1)}}</td></tr>`).join('')}}</tbody></table></details>` : '';
+  const peers = c.peers ? `<details><summary>${{c.trend ? `Players on the trend line${{c.peer_total > c.peers.length ? ` (closest ${{c.peers.length}} of ${{c.peer_total}})` : ''}}` : `Compared with ${{c.peers.length}} players`}}</summary>
+    <table><thead><tr><th>Player</th><th>Price</th><th>Points</th><th>xFPL</th></tr></thead><tbody>${{c.peers.map(r =>
+      `<tr><td>${{mtEsc(r.name)}} <span class="mt-meta">${{mtEsc(r.team)}}</span></td><td>£${{r.price.toFixed(1)}}m</td><td>${{r.points.toFixed(1)}}</td><td>${{r.xfpl.toFixed(1)}}</td></tr>`).join('')}}</tbody></table></details>` : '';
+  return `<div class="mt-card">${{head}}${{compare}}${{facts}}${{c.n ? mtChart(c) : ''}}
+    <div class="mt-sub">Next 5 gameweeks (${{['GKP','DEF'].includes(c.position) ? 'defensive' : 'attacking'}} difficulty, 100 = hardest)</div>
+    <div class="mt-fix">${{mtFixtures(c)}}</div>${{swaps}}${{matches}}${{peers}}</div>`;
+}}
+
+function renderMyTeam() {{
+  const el = document.getElementById('mt-body');
+  if (!MY_TEAM.ok) {{
+    el.innerHTML = `<div class="mt-msg"><b>My Team isn't available right now.</b><br>${{mtEsc(MY_TEAM.message)}} The other tabs are unaffected. Try running the build again later.</div>`;
+    return;
+  }}
+  const counts = {{}};
+  MY_TEAM.cards.forEach(c => counts[c.verdict] = (counts[c.verdict] || 0) + 1);
+  el.innerHTML = `<div class="mt-summary">${{Object.entries(counts).map(([v, n]) => `${{n}} ${{v}}`).join(' · ')}}</div>
+    <div class="mt-note">Squad from the GW${{MY_TEAM.gw}} deadline. Transfers made since then aren't included.${{MY_TEAM.free_hit_skipped ? ` Your GW${{MY_TEAM.current_gw}} Free Hit squad is ignored.` : ''}}</div>
+    <div class="mt-note">Judged on each club's last ${{MY_TEAM.window}} matches, with recent ones counting more. xFPL here is what each performance deserved, so it differs from the forward-looking xFPL in the Players tab.</div>
+    <div class="mt-grid">${{MY_TEAM.cards.map(mtCard).join('')}}</div>`;
+}}
+
+// -----------------------------------------------------------------------
 // Tab switching
 // -----------------------------------------------------------------------
 function setMainTab(tab, btn) {{
@@ -816,11 +973,15 @@ function setMainTab(tab, btn) {{
   document.getElementById('tab-chart').style.display   = tab === 'chart'   ? '' : 'none';
   document.getElementById('tab-teams').style.display   = tab === 'teams'   ? '' : 'none';
   document.getElementById('tab-h2h').style.display     = tab === 'h2h'     ? '' : 'none';
+  document.getElementById('tab-myteam').style.display  = tab === 'myteam'  ? '' : 'none';
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   btn.classList.add('active');
   if (tab === 'chart' && chartState.player) drawChart();
   if (tab === 'teams') renderTeamTab();
   if (tab === 'h2h')   initH2H();
+  if (tab === 'myteam') renderMyTeam();
+  const pager = document.getElementById('pagination');   // belongs to the Players tab
+  if (pager) pager.style.display = tab === 'myteam' ? 'none' : 'flex';
 }}
 
 // -----------------------------------------------------------------------
@@ -1035,7 +1196,7 @@ def main():
         print("  Warning: merged_teams.json not found — Teams tab will be empty. Run the full pipeline to generate it.")
     generated_at = datetime.now().strftime("%d %b %Y, %H:%M")
 
-    html = build_html(players, teams, generated_at)
+    html = build_html(players, teams, load_my_team(), generated_at)
 
     out_path = Path("fpl_dashboard.html")
     out_path.write_text(html, encoding="utf-8")

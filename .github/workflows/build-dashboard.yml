@@ -42,6 +42,11 @@ jobs:
       - name: Merge data
         run: python merge.py
 
+      # The other tabs still publish if this step fails; the My Team tab shows a message.
+      - name: Analyse my team
+        run: python my_team.py
+        continue-on-error: true
+
       - name: Generate dashboard
         run: python generate_dashboard.py
 
